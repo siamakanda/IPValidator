@@ -112,6 +112,76 @@ def build_validation_url(dialer_url: str) -> str:
     return urlunparse(parsed) + validation_path
 
 
+def build_validation_candidates(dialer_url: str):
+    """Build ordered candidate URLs for locating the validation form."""
+    base = dialer_url.rstrip('/')
+    parsed = urlparse(base)
+    host = parsed.hostname
+    scheme = parsed.scheme or "https"
+    netloc = parsed.netloc
+    path = parsed.path.rstrip('/')
+
+    candidates = [build_validation_url(dialer_url)]
+
+    def add(url):
+        if url not in candidates:
+            candidates.append(url)
+
+    if host:
+        if path:
+            dirpath = path.rsplit('/', 1)[0]
+            add(f"{scheme}://{netloc}{dirpath}/valid8.php")
+            add(f"{scheme}://{netloc}/valid8.php")
+
+        add(f"https://{host}:446/valid8.php")
+        add(f"https://{host}:81/valid8.php")
+        add(f"http://{host}:81/valid8.php")
+        add(f"https://{host}/valid8.php")
+
+        add(base + "/")
+        add(f"https://{host}:446/")
+        add(f"https://{host}:81/")
+        add(f"http://{host}:81/")
+
+    return candidates
+
+
+def find_validation_form(session, candidates):
+    """Probe candidate URLs for a login form; returns (url, form, error)."""
+    primary_error = None
+
+    for index, url in enumerate(candidates):
+        try:
+            get_response = retry_request(session.get, url, timeout=(CONNECT_TIMEOUT, READ_TIMEOUT))
+            get_response.raise_for_status()
+        except requests.exceptions.Timeout:
+            if index == 0:
+                return None, None, "Connection timed out after retries (Server offline?)"
+            continue
+        except requests.exceptions.HTTPError as http_err:
+            if index == 0:
+                primary_error = f"HTTP Error {http_err.response.status_code}"
+            continue
+        except Exception as e:
+            if index == 0:
+                return None, None, f"Connection error: {e}"
+            continue
+
+        soup = BeautifulSoup(get_response.text, "html.parser")
+        form = soup.find("form")
+        if form:
+            text_input = form.find("input", {"type": "text"})
+            pass_input = form.find("input", {"type": "password"})
+            if text_input and pass_input:
+                return url, form, None
+            if index == 0:
+                primary_error = "Could not identify login fields."
+        elif index == 0:
+            primary_error = "No authentication form found."
+
+    return None, None, primary_error or "No authentication form found."
+
+
 def is_retryable(exception):
     """Check if an exception is worth retrying (transient) vs permanent."""
     err_str = str(exception).lower()
@@ -139,7 +209,7 @@ def retry_request(func, *args, **kwargs):
 
 
 def validate_ip_on_server(dialer_url, username, password, name):
-    validation_url = build_validation_url(dialer_url)
+    candidates = build_validation_candidates(dialer_url)
 
     with requests.Session() as session:
         session.headers.update({
@@ -149,19 +219,12 @@ def validate_ip_on_server(dialer_url, username, password, name):
         session.verify = False  # Disable SSL verification for this session
 
         try:
-            get_response = retry_request(session.get, validation_url, timeout=(CONNECT_TIMEOUT, READ_TIMEOUT))
-            get_response.raise_for_status()
-
-            soup = BeautifulSoup(get_response.text, "html.parser")
-            form = soup.find("form")
-            if not form:
-                return f"[-] {name}: No authentication form found."
+            validation_url, form, error = find_validation_form(session, candidates)
+            if error:
+                return f"[-] {name}: {error}"
 
             text_input = form.find("input", {"type": "text"})
             pass_input = form.find("input", {"type": "password"})
-            if not text_input or not pass_input:
-                return f"[-] {name}: Could not identify login fields."
-
             user_field_name = text_input.get("name")
             pass_field_name = pass_input.get("name")
 
@@ -173,10 +236,19 @@ def validate_ip_on_server(dialer_url, username, password, name):
 
             post_response = retry_request(session.post, validation_url, data=payload, timeout=(CONNECT_TIMEOUT, READ_TIMEOUT))
 
-            if "Login Validated" in post_response.text or "Redirecting" in post_response.text:
+            body = post_response.text
+            body_lower = body.lower()
+
+            if "Login Validated" in body or "Redirecting" in body:
                 return f"[+] {name}: Successfully whitelisted!"
-            else:
-                return f"[-] {name}: Validation failed or response changed."
+
+            if any(marker in body_lower for marker in ("login incorrect", "account is inactive", "incorrect", "invalid credentials", "access denied", "too many attempts")):
+                return f"[-] {name}: Login rejected (check API credentials)."
+
+            if any(marker in body_lower for marker in ("successfully whitelisted", "successfully approved", "successfully validated", "has been whitelisted", "ip whitelisted", "whitelist successful", "has been approved", "ip approved", "access granted")):
+                return f"[+] {name}: Successfully whitelisted!"
+
+            return f"[-] {name}: Validation failed or response changed."
 
         except requests.exceptions.Timeout:
             return f"[-] {name}: Connection timed out after retries (Server offline?)"
